@@ -42,13 +42,17 @@ function processIdentity(row) {
 function registrations() {
   let files; try { files=readdirSync(join(root,'sessions')).filter(f=>/^\d+\.json$/.test(f)); } catch(e) { if(e.code==='ENOENT')return {rows:[],warnings:[]}; throw e; }
   const rows=[],warnings=[];
-  for(const f of files)try {
-    const row=readRegistration(join(root,'sessions',f)),identity=processIdentity(row);
-    if(identity!=='gone')rows.push({...row,processIdentity:identity});
-  } catch(e) {
-    if(missing(e))continue;
-    const message=e.code==='EPERM'?`${e.message}. Cannot verify this session. Retry list only with host approval. If approval is unavailable, stop here and report the restriction. Do not use the raw registration or socket.`:e.message;
-    warnings.push({file:f,error:e.code||'unreadable_registry',message});
+  for(const f of files){
+    let row;
+    try {
+      row=readRegistration(join(root,'sessions',f));
+      const identity=processIdentity(row);
+      if(identity!=='gone')rows.push({...row,processIdentity:identity});
+    } catch(e) {
+      if(missing(e))continue;
+      const message=row&&e.code==='EPERM'?`${e.message}. Cannot verify this session. Retry list only with host approval. If approval is unavailable, stop here and report the restriction. Do not use the raw registration or socket.`:e.message;
+      warnings.push({file:f,error:e.code||'unreadable_registry',message});
+    }
   }
   return {rows,warnings};
 }

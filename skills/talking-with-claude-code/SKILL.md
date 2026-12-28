@@ -36,10 +36,10 @@ bun "$s" read --id "$id" --tail 12
 
 `open` binds the target without sending. The first `send` gives Claude your return address. You are not in Claude's `ListAgents`. Both sides can then send independently, even between waits. In a persistent Bun MCP or CodeAct runtime, see [the Bun API](references/bun-api.md) for a channel object that tracks its own cursor.
 
-CLI example using `jq`, with `id` and `pid` from a fresh list. Declare your actual `--sender-mode` on `open` if known (see below). Keep `channel` and `cursor` across tool calls; shell variables may not persist.
+Use `id` and `pid` from a fresh list. Declare your actual `--sender-mode` on `open` if known (see below). Keep `channel` and `cursor` across tool calls; shell variables may not persist.
 
 ```sh
-channel=$(bun "$s" open --id "$id" --pid "$pid" --name "Codex · review" | jq -er .channel) || exit 1
+channel=$(bun "$s" open --id "$id" --pid "$pid" --name "Codex · review" | bun -e 'process.stdout.write((await Bun.stdin.json()).channel)') || exit 1
 bun "$s" send --channel "$channel" --text - <<'MESSAGE'
 Please review the proposed change and send me your findings.
 MESSAGE
@@ -51,7 +51,7 @@ For each answer, run only this wait step. Inspect the JSON even on exit 2:
 ```sh
 result=$(bun "$s" wait --channel "$channel" --after "$cursor" --until reply --timeout 60) || [ "$?" = 2 ] || exit 1
 printf '%s\n' "$result"
-cursor=$(printf '%s' "$result" | jq -er .cursor)
+cursor=$(printf '%s' "$result" | bun -e 'process.stdout.write((await Bun.stdin.json()).cursor)') || exit 1
 ```
 
 - For a follow-up, send on the **same channel**, then wait with the updated cursor. Never reset it to 0. `--channel` takes the `request.json` path, not the `uds:` address. `--name` is an unverified display label, 1–64 visible characters; never use it for routing.
@@ -70,7 +70,8 @@ bun "$s" send --id "$id" --pid "$pid" --wait 60 --text - <<'MESSAGE'
 MESSAGE
 ```
 
-- Omit `--wait` **only** for a notification that needs no answer or an exact-text send. This gives Claude no return address, even with `--sender-mode`. Never ask for feedback this way. `read --after <returned-cursor> --events` can verify subsequent activity, not provide a reply channel.
+- Omit `--wait` **only** for a notification that needs no answer or an exact-text send. This gives Claude no return address. Never ask for feedback this way. `read --after <returned-cursor> --events` can verify subsequent activity, not provide a reply channel.
+- `--sender-mode` adds a one-way notice to notifications. If the mode is unknown, include “No return address; keep any response here” in notifications you compose. Never add anything to an exact-text send.
 - Use `--wait 0` for an immediate `request` handle. Continue with `wait --request <path> --timeout 60`, without resending. Timeouts leave the receiver active; replies between waits are cached, and repeated waits return the same first reply.
 - The one-reply receiver exits after a reply, refusal or expiry. Default lifetime is one hour; set `send --reply-ttl <seconds>` up to 86400. Exit code 2 indicates no accepted reply. Finish with `close --request <path>`.
 - Use channels for native delivery receipts; one-reply inboxes primarily receive explicit `SendMessage` replies. Claude may choose not to reply. Inspect reply content before declaring completion.
