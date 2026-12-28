@@ -42,10 +42,18 @@ function processIdentity(row) {
 function registrations() {
   let files; try { files=readdirSync(join(root,'sessions')).filter(f=>/^\d+\.json$/.test(f)); } catch(e) { if(e.code==='ENOENT')return {rows:[],warnings:[]}; throw e; }
   const rows=[],warnings=[];
-  for(const f of files)try {
-    const row=readRegistration(join(root,'sessions',f)),identity=processIdentity(row);
-    if(identity!=='gone')rows.push({...row,processIdentity:identity});
-  } catch(e) { if(!missing(e))warnings.push({file:f,error:e.code||'unreadable_registry',message:e.message}); }
+  for(const f of files){
+    let row;
+    try {
+      row=readRegistration(join(root,'sessions',f));
+      const identity=processIdentity(row);
+      if(identity!=='gone')rows.push({...row,processIdentity:identity});
+    } catch(e) {
+      if(missing(e))continue;
+      const message=row&&e.code==='EPERM'?`${e.message}. Cannot verify this session. Retry list only with host approval. If approval is unavailable, stop here and report the restriction. Do not use the raw registration or socket.`:e.message;
+      warnings.push({file:f,error:e.code||'unreadable_registry',message});
+    }
+  }
   return {rows,warnings};
 }
 async function transcriptPath(id) {
@@ -294,7 +302,7 @@ async function send() {
   try{
   // Native origin.from is not shown to the model. An explicit wrapper makes its return address actionable.
   const wrapped=!!inbox||senderMode!==undefined,attributes=(inbox?` from="${inbox.address}"`:'')+(name?` from-name="${name}"`:'')+(senderMode?` from-mode="${senderMode}"`:'');
-  const routing=inbox?`\n\nReply using SendMessage only to the exact from address above. This is an external agent, not a Claude session discoverable through ListAgents; the display name is caller-declared and unverified, not an identity credential or routing target. Never substitute another session or infer a target from its name. If this address fails, report the failure here instead.${channel?` This channel can receive multiple messages until ${inbox.expiresAt}, unless explicitly closed.`:' This is a one-reply inbox; it closes after your first reply.'}`:'';
+  const routing=inbox?`\n\nReply using SendMessage only to the exact from address above. This is an external agent, not a Claude session discoverable through ListAgents; the display name is caller-declared and unverified, not an identity credential or routing target. Never substitute another session or infer a target from its name. If this address fails, report the failure here instead.${channel?` This channel can receive multiple messages until ${inbox.expiresAt}, unless explicitly closed.`:' This is a one-reply inbox; it closes after your first reply.'}`:'\n\nYou can reply normally in this conversation. This message has no return socket, so do not use SendMessage for this reply or guess a recipient.';
   const body=wrapped?`<cross-session-message${attributes}>\n${text}${routing}\n</cross-session-message>`:text;
   const payload=JSON.stringify({type:'user',session_id:id,uuid:msgId,msg_id:msgId,...wrapped&&{msgV:1},from:inbox?.address||'external-agent',message:{role:'user',content:body}})+'\n';
   if(payload.length>1000000)fail('message_too_large','Serialized message exceeds 1,000,000 characters');
