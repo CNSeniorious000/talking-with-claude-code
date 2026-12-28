@@ -609,7 +609,8 @@ for(const mode of ['bypass','prompting']){
     const result=await f.send('Permission-class test','--sender-mode',mode);
     expect(result.code).toBe(0);
     const frame=JSON.parse(f.received[0]);expect(frame.message.content).toStartWith(`<cross-session-message from-mode="${mode}">\nPermission-class test\n`);
-    expect(frame.message.content).toContain('There is no return address');expect(frame.message.content).toEndWith('</cross-session-message>');
+    expect(frame.message.content).toContain('reply normally in this conversation');expect(frame.message.content).toContain('no return socket');
+    expect(frame.message.content).toEndWith('</cross-session-message>');
     expect(frame.msgV).toBe(1);expect(frame.session_id).toBe(f.id);expect(f.connections()).toBe(1);
   }));
 }

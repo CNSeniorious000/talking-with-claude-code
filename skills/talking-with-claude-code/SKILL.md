@@ -11,8 +11,8 @@ metadata:
 
 This skill connects **external agents** to existing local Claude Code sessions. It does not launch Claude Code or start a new reviewer.
 
-- **Inside Claude Code:** use native `ListAgents` and `SendMessage` for Claude peers. To let an external agent reach you, give it your session UUID and ask it to initiate using this skill. Reply via `SendMessage` only to the exact `from="uds:…"` supplied in its message. Never guess by name or substitute another address. If there is no return address or it fails, keep the response here.
-- **Outside Claude Code:** for discussion, reviews, coordination or progress updates, default to a reusable channel. Only use a one-reply inbox for a single answer, or a one-way send for notification only or exact text.
+- **Inside Claude Code:** use native `ListAgents` and `SendMessage` for Claude peers. To let an external agent reach you, give it your session UUID and ask it to initiate using this skill. You can always reply normally in your current conversation. To send a reply back to the agent, use `SendMessage` only with the exact `from="uds:…"` supplied in its message. If missing or unreachable, never guess or substitute another address.
+- **Outside Claude Code:** for discussion, reviews, coordination or progress updates, default to a reusable channel. Use a one-reply inbox for a single direct answer, or a one-way send when no reply needs to come back to you.
 - **Inspection only:** use `list` / `read`, never send. For navigation, drafts, explanations or troubleshooting, do not inspect or contact sessions unless requested.
 
 Resolve `scripts/sessions.mjs` relative to this skill. Run it with Bun. Commands emit JSON; `follow` emits NDJSON. Select Claude data with `--config-dir <path>` or `CLAUDE_CONFIG_DIR` (default `~/.claude`).
@@ -62,7 +62,7 @@ cursor=$(printf '%s' "$result" | bun -e 'process.stdout.write((await Bun.stdin.j
 - On timeout, keep the handle and cursor. Never resend just because a wait timed out. For `queued` sends, query `status --channel "$channel" --message-id "$messageId"`. See [delivery and recovery](references/delivery.md) for retries, lost handles, expiry or queue limits.
 - Channels expire after one hour; set `open --ttl <seconds>` up to 86400. Waits do not extend expiry. Keep the channel open while further messages are expected. When finished, resolve uncertain sends, then run `bun "$s" close --channel "$channel"` to delete cached state and report any queued messages never attempted.
 
-## Single reply or notification only
+## Single direct reply or one-way send
 
 ```sh
 bun "$s" send --id "$id" --pid "$pid" --wait 60 --text - <<'MESSAGE'
@@ -70,8 +70,8 @@ bun "$s" send --id "$id" --pid "$pid" --wait 60 --text - <<'MESSAGE'
 MESSAGE
 ```
 
-- Omit `--wait` **only** for a notification that needs no answer or an exact-text send. This gives Claude no return address. Never ask for feedback this way. `read --after <returned-cursor> --events` can verify subsequent activity, not provide a reply channel.
-- `--sender-mode` adds a one-way notice to notifications. If the mode is unknown, include “No return address; keep any response here” in notifications you compose. Never add anything to an exact-text send.
+- Without `--wait`, Claude can still answer normally in its own conversation. Only the return socket is absent. Use `read --after <returned-cursor> --events` to check for that answer, or use a channel if you need it sent back to you.
+- `--sender-mode` adds this guidance to one-way sends. If the mode is unknown, you can say “Reply normally here; this message has no return socket.” Never add anything to an exact-text send.
 - Use `--wait 0` for an immediate `request` handle. Continue with `wait --request <path> --timeout 60`, without resending. Timeouts leave the receiver active; replies between waits are cached, and repeated waits return the same first reply.
 - The one-reply receiver exits after a reply, refusal or expiry. Default lifetime is one hour; set `send --reply-ttl <seconds>` up to 86400. Exit code 2 indicates no accepted reply. Finish with `close --request <path>`.
 - Use channels for native delivery receipts; one-reply inboxes primarily receive explicit `SendMessage` replies. Claude may choose not to reply. Inspect reply content before declaring completion.
