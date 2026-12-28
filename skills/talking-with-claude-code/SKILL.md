@@ -71,7 +71,7 @@ MESSAGE
 ```
 
 - Without `--wait`, Claude can still answer normally in its own conversation. Only the return socket is absent. Use `read --after <returned-cursor> --events` to check for that answer, or use a channel if you need it sent back to you.
-- `--sender-mode` adds this guidance to one-way sends. If the mode is unknown, you can say “Reply normally here; this message has no return socket.” Never add anything to an exact-text send.
+- `--sender-mode` adds this guidance to one-way sends. If the mode is unknown, include this note in one-way messages you compose: “You can reply normally here. This message has no return socket; do not guess a recipient.” Never add anything to an exact-text send.
 - Use `--wait 0` for an immediate `request` handle. Continue with `wait --request <path> --timeout 60`, without resending. Timeouts leave the receiver active; replies between waits are cached, and repeated waits return the same first reply.
 - The one-reply receiver exits after a reply, refusal or expiry. Default lifetime is one hour; set `send --reply-ttl <seconds>` up to 86400. Exit code 2 indicates no accepted reply. Finish with `close --request <path>`.
 - Use channels for native delivery receipts; one-reply inboxes primarily receive explicit `SendMessage` replies. Claude may choose not to reply. Inspect reply content before declaring completion.
