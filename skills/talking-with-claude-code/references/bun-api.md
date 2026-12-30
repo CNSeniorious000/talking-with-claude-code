@@ -17,14 +17,14 @@ var answer = await channel.wait({ timeout: 20 });
 console.log(answer, channel.snapshot());
 ```
 
-Retain the channel object across Bun calls. It owns the recipient and advances its cursor after each successful wait. `senderMode`, when known, belongs only on `connect`, never `channel.send`. Sender permissions and target identity checks are unchanged.
+Retain the channel object across Bun calls. It owns the recipient and advances its cursor after each successful wait. `senderMode`, when known, belongs only on `connect`, never `channel.send`. On Windows, the native peer runs in `prompting` mode and rejects `bypass`. If approvals are disabled, omit `senderMode` on `connect`, `open` and peer-backed `send` calls rather than claiming `prompting`. Only a one-way send from the target's own hook skips the peer.
 
 | Method / field | Meaning |
 | --- | --- |
 | `channel.send({ text, messageId? })` | Submit once; returns an outgoing `messageId`, never an incoming `seq`. Same-ID retries retain the existing delivery attempt. |
 | `channel.wait({ timeout?, until? })` | Defaults to `until: "reply"`; collects intermediate receipts. `"event"` returns one receipt or reply. Timeout advances past any receipts and preserves the channel. |
 | `channel.status({ messageId })` | Query an outgoing submission. |
-| `channel.close()` | Close and release cached state; repeated close on this object is safe. `closed` becomes true only after a successful close. |
+| `channel.close()` | Await pending sends first: closing removes cached results. Repeated close on this object is safe. `closed` becomes true only after a successful close. |
 | `channel.handle` | Private `request.json` file handle for recovery, not a message address. |
 | `channel.address` | Actual `uds:` reply address. |
 | `channel.cursor` | Read-only incoming event cursor; no manual `after` on the bound object's wait. |
