@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { tmpdir } from 'node:os';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -141,6 +141,27 @@ if(windows)test('Windows never substitutes a hook send for a reply request or mi
   expect((await f.send('other','--sender-mode','bypass')).data.error).toBe('sender_mode_mismatch');
   expect(f.connections()).toBe(0);
 }));
+
+if(windows)test('a reader blocking Windows job replacement cannot lose a submission or strand the peer',async()=>{
+  const {dlopen,ptr}=await import('bun:ffi'),{privateDirectory}=await import('../skills/talking-with-claude-code/scripts/windows.mjs');
+  const peer=await import('../skills/talking-with-claude-code/scripts/peer.mjs');
+  const {receiveReply,sendChannel,outgoingStatus,closeReply}=await import('../skills/talking-with-claude-code/scripts/reply-store.mjs');
+  const kernel=dlopen('kernel32.dll',{CreateFileW:{args:['ptr','u32','u32','ptr','u32','u32','ptr'],returns:'i64'},CloseHandle:{args:['i64'],returns:'i32'}});
+  const directory=privateDirectory(),request=join(directory,'request.json'),id=randomUUID(),outgoing=join(directory,'outgoing');
+  let sends=0,closes=0,lock=-1n;
+  const start=spyOn(peer,'startPeer').mockResolvedValue({send(){sends++},wait:()=>({status:'cancelled'}),cancel(){},close(){closes++}});
+  try{
+    mkdirSync(outgoing);writeFileSync(request,JSON.stringify({kind:'claude-code-reply',version:1,directory,expiresAt:new Date(Date.now()+30000).toISOString(),channel:{id:randomUUID()}}));
+    // 先入队再启动接收器，确保读句柄在发送前已阻止替换，并一直持有到 peer 退出。
+    const pending=sendChannel(request,'fixture',id,true),path=Buffer.from(join(outgoing,id+'.json')+'\0','utf16le');
+    lock=kernel.symbols.CreateFileW(ptr(path),0x80000000,1,null,3,0,null);expect(lock).not.toBe(-1n);
+    const [sent]=await Promise.all([pending,receiveReply(request,()=>{})]);
+    expect(sent.status).toBe('submitted');expect(sends).toBe(1);expect(closes).toBe(1);
+    expect(outgoingStatus(request,id)).toMatchObject({status:'submitted',sentAt:sent.sentAt});expect(existsSync(join(directory,'done.json'))).toBe(true);
+    kernel.symbols.CloseHandle(lock);lock=-1n;
+    expect(await closeReply(request)).toEqual({status:'closed',request});expect(existsSync(directory)).toBe(false);
+  }finally{if(lock!==-1n)kernel.symbols.CloseHandle(lock);start.mockRestore();kernel.close();rmSync(directory,{recursive:true,force:true})}
+},15000);
 
 test('list and read inspect the owned live PID without connecting to its inbox', () => fixture(async f => {
   const request = turn('user', 'Review this branch'), reply = turn('assistant', 'Still reviewing', request.uuid);

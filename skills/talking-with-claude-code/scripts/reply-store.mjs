@@ -24,13 +24,19 @@ function publish(directory,name,value){
 async function publishOutcome(directory,name,{messageId,hash,queuedAt},result){
   const value={messageId,hash,queuedAt,result};
   if(!windows)return publish(directory,name,value);
-  // Windows 上并发读取可能短暂阻止替换文件。只重试结果文件的原子重命名，绝不重新投递。
   const file=join(directory,name),temporary=file+'.tmp';
   writeFileSync(temporary,JSON.stringify(value),{mode:0o600});
-  for(let attempt=0;;attempt++){
-    try{await rename(temporary,file);return}
-    catch(e){if(attempt>=8||!['EPERM','EBUSY','EACCES'].includes(e.code))throw e}
+  try{await rename(temporary,file)}catch(e){
+    if(!['EPERM','EBUSY','EACCES'].includes(e.code))throw e;
+    // 读者可能一直不共享删除权限。原子发布到新文件，保留原任务占用的消息 ID，不重新投递。
+    linkSync(temporary,file+'.result');unlinkSync(temporary);
   }
+}
+function outgoingJob(file){
+  const done=existsSync(join(dirname(file),'..','done.json'));
+  const job=privateFile(windows&&existsSync(file+'.result')?file+'.result':file);
+  if(done&&!job.result)job.result={error:'outcome_unknown',message:'Could not record the send result. Do not resend.'};
+  return job;
 }
 function load(request){
   if(!request||basename(request)!=='request.json')throw failure('invalid_argument','--request requires the request.json path returned by send');
@@ -85,7 +91,7 @@ export async function receiveReply(request,validateTarget){
           wake=false;
           for(const name of readdirSync(outgoing).filter(name=>/^[0-9a-f-]{36}\.json$/.test(name)&&!processed.has(name))){
             if(stopping)break;
-            const job=privateFile(join(outgoing,name));processed.add(name);if(job.result)continue;
+            const job=outgoingJob(join(outgoing,name));processed.add(name);if(job.result)continue;
             let result;
             try{
               if(job.messageId+'.json'!==name||typeof job.payload!=='string')throw failure('invalid_outgoing','Invalid queued message');
@@ -126,19 +132,19 @@ export async function receiveReply(request,validateTarget){
   finally{
     stopping=true;watcher?.close();outgoingWatcher?.close();process.off('SIGINT',cancel);process.off('SIGTERM',cancel);
     await draining;
-    if(windows||data.channel?.id){
-      const outgoing=join(directory,'outgoing'),undelivered=[];
-      for(const name of readdirSync(outgoing).filter(name=>/^[0-9a-f-]{36}\.json$/.test(name))){
-        const job=privateFile(join(outgoing,name));if(job.result)continue;
-        if(processed.has(name))await publishOutcome(outgoing,name,job,{error:'outcome_unknown',message:'Could not record the send result. Do not resend.'});
-        else{
+    await inbox?.close();
+    const undelivered=[];
+    try{
+      if(windows||data.channel?.id){
+        const outgoing=join(directory,'outgoing');
+        for(const name of readdirSync(outgoing).filter(name=>/^[0-9a-f-]{36}\.json$/.test(name)&&!processed.has(name))){
+          const job=outgoingJob(join(outgoing,name));if(job.result)continue;
           undelivered.push(job.messageId);
           await publishOutcome(outgoing,name,job,{error:'channel_closed',message:'Channel closed before this queued message was sent'});
         }
       }
-      if(undelivered.length)result={...result,undelivered};
-    }
-    await inbox?.close();
+    }catch(e){result={status:'inbox_error',message:e.message}}
+    if(undelivered.length)result={...result,undelivered};
     publish(directory,'reply.json',result);publish(directory,'done.json',{closedAt:new Date().toISOString()});
   }
 }
@@ -179,10 +185,10 @@ export async function sendChannel(channel,payload,messageId,single=false){
     try{writeFileSync(temporary,JSON.stringify({messageId,hash,payload,queuedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});try{linkSync(temporary,file);reused=false}catch(e){if(e.code!=='EEXIST')throw e}}
     finally{try{unlinkSync(temporary)}catch(e){if(e.code!=='ENOENT')throw e}}
   }
-  const job=privateFile(file);if(job.hash!==hash)throw failure('idempotency_conflict','This message ID was already used with different content');
+  const job=outgoingJob(file);if(job.hash!==hash)throw failure('idempotency_conflict','This message ID was already used with different content');
   // The worker owns both sockets, matching Claude's verified sender PID. Publish before connecting so fast receipts correlate.
   let result;
-  try{result=await observe(outgoing,()=>privateFile(file).result,10)}
+  try{result=await observe(outgoing,()=>outgoingJob(file).result,10)}
   catch(e){if(e.code==='ENOENT')throw failure('outcome_unknown','Channel state was removed during submission; do not resend with a new ID');throw e}
   if(result?.error)throw failure(result.error,result.message);
   if(single&&!result)throw failure('outcome_unknown','Submission is still pending. Keep the returned request and do not resend.');
@@ -193,7 +199,7 @@ export function outgoingStatus(channel,messageId){
   try{
     const {directory}=loadChannel(channel),file=join(directory,'outgoing',messageId+'.json');
     if(!existsSync(file))throw failure('message_unknown','No outgoing message with this ID is recorded in this channel');
-    const job=privateFile(file);return {channel,messageId,queuedAt:job.queuedAt,...job.result||{status:'queued'}};
+    const job=outgoingJob(file);return {channel,messageId,queuedAt:job.queuedAt,...job.result||{status:'queued'}};
   }catch(e){if(e.code==='ENOENT')throw failure('channel_closed','Channel state is no longer available');throw e}
 }
 export function listChannels(configDir,validateTarget){
@@ -242,7 +248,7 @@ export async function closeReply(request){
   if(existsSync(outgoing)){
     const stat=lstatSync(outgoing);if(!stat.isDirectory()||stat.isSymbolicLink()||!isPrivate(outgoing,stat))throw failure('unsafe_request','Invalid outgoing directory');
     for(const name of readdirSync(outgoing)){
-      if(!/^[0-9a-f-]{36}\.json(?:\.[0-9a-f-]{36})?(?:\.tmp)?$/.test(name))throw failure('unsafe_request','Unexpected outgoing file');
+      if(!/^[0-9a-f-]{36}\.json(?:\.result|(?:\.[0-9a-f-]{36})?\.tmp)?$/.test(name))throw failure('unsafe_request','Unexpected outgoing file');
       const file=join(outgoing,name);privateFile(file);unlinkSync(file);
     }
     rmdirSync(outgoing);
