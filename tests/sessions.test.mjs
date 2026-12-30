@@ -169,11 +169,19 @@ if(windows)test('a reader blocking Windows job replacement cannot lose a submiss
   const start=spyOn(peer,'startPeer').mockResolvedValue({send(){sends++},wait:()=>({status:'cancelled'}),cancel(){},close(){closes++}});
   try{
     mkdirSync(outgoing);writeFileSync(request,JSON.stringify({kind:'claude-code-reply',version:1,directory,expiresAt:new Date(Date.now()+30000).toISOString(),channel:{id:randomUUID()}}));
+    // 模拟 16 个已解锁的回退任务。若不先回收旧 payload，第 17 条就会超过 16 MiB。
+    const payload='x'.repeat(999000),previous=Array.from({length:16},()=>randomUUID());
+    for(const messageId of previous){
+      const file=join(outgoing,messageId+'.json');
+      writeFileSync(file,JSON.stringify({messageId,payload}));writeFileSync(file+'.result',JSON.stringify({messageId,result:{status:'submitted'}}));
+    }
     // 先入队再启动接收器，确保读句柄在发送前已阻止替换，并一直持有到 peer 退出。
-    const pending=sendChannel(request,'fixture',id,true),path=Buffer.from(join(outgoing,id+'.json')+'\0','utf16le');
+    const pending=sendChannel(request,payload,id,true),path=Buffer.from(join(outgoing,id+'.json')+'\0','utf16le');
+    if(!existsSync(join(outgoing,id+'.json')))await pending;
     lock=kernel.symbols.CreateFileW(ptr(path),0x80000000,1,null,3,0,null);expect(lock).not.toBe(-1n);
     const [sent]=await Promise.all([pending,receiveReply(request,()=>{})]);
     expect(sent.status).toBe('submitted');expect(sends).toBe(1);expect(closes).toBe(1);
+    expect(previous.every(messageId=>outgoingStatus(request,messageId).status==='submitted'&&!readFileSync(join(outgoing,messageId+'.json'),'utf8').includes('payload'))).toBe(true);
     expect(outgoingStatus(request,id)).toMatchObject({status:'submitted',sentAt:sent.sentAt});expect(existsSync(join(directory,'done.json'))).toBe(true);
     kernel.symbols.CloseHandle(lock);lock=-1n;
     expect(await closeReply(request)).toEqual({status:'closed',request});expect(existsSync(directory)).toBe(false);

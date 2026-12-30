@@ -34,7 +34,11 @@ async function publishOutcome(directory,name,{messageId,hash,queuedAt},result){
 }
 function outgoingJob(file){
   const done=existsSync(join(dirname(file),'..','done.json'));
-  const job=privateFile(windows&&existsSync(file+'.result')?file+'.result':file);
+  if(windows&&existsSync(file+'.result')){
+    // 并发入队可能已将结果移回原路径；只在回退文件消失时改读原路径。
+    try{return privateFile(file+'.result')}catch(e){if(existsSync(file+'.result'))throw e}
+  }
+  const job=privateFile(file);
   if(done&&!job.result)job.result={error:'outcome_unknown',message:'Could not record the send result. Do not resend.'};
   return job;
 }
@@ -178,7 +182,13 @@ export async function sendChannel(channel,payload,messageId,single=false){
   const {directory}=single?load(channel):loadChannel(channel,{active:true}),outgoing=join(directory,'outgoing'),file=join(outgoing,messageId+'.json');
   const hash=createHash('sha256').update(payload).digest('hex');let reused=true;
   if(!existsSync(file)){
-    const entries=readdirSync(outgoing).filter(name=>name.endsWith('.json'));
+    const files=readdirSync(outgoing),entries=files.filter(name=>name.endsWith('.json'));
+    // Windows 读锁解除后用完整结果原子替换原任务，回收 payload，但消息 ID 始终有占位。
+    if(windows)for(const name of files){
+      if(!/^[0-9a-f-]{36}\.json\.result$/.test(name))continue;
+      const result=join(outgoing,name);
+      try{renameSync(result,result.slice(0,-7))}catch(e){if(!['ENOENT','EPERM','EBUSY','EACCES'].includes(e.code))throw e}
+    }
     if(entries.length>=1024||entries.reduce((size,name)=>size+lstatSync(join(outgoing,name)).size,0)+Buffer.byteLength(payload)>16*1024*1024)throw failure('outgoing_full','Channel outgoing journal is full; drain it before opening a new channel');
     const temporary=file+'.'+randomUUID()+'.tmp';
     // link() publishes a complete job only if its ID is still unused, including concurrent retries.
@@ -241,7 +251,8 @@ export async function closeReply(request){
   const {directory}=load(request);
   if(!existsSync(join(directory,'done.json'))){
     writeFileSync(join(directory,'cancel'),'',{mode:0o600});
-    const done=await observe(directory,()=>existsSync(join(directory,'done.json'))?true:undefined,6);
+    // Windows 可能仍在等待原生发送确认（8 秒），之后 peer 退出最多还需 3 秒。
+    const done=await observe(directory,()=>existsSync(join(directory,'done.json'))?true:undefined,windows?15:6);
     if(!done)throw failure('reply_close_timeout','Receiver has not confirmed shutdown; request state was retained');
   }
   const ended=privateFile(join(directory,'reply.json')),outgoing=join(directory,'outgoing');
