@@ -47,7 +47,8 @@ function observe(directory,read,seconds){
     const check=()=>{try{const value=read();if(value!==undefined)done(value)}catch(e){done(undefined,e)}};
     try{
       // Subscribe before reading so a reply arriving between invocations cannot be missed.
-      watcher=watch(directory,(_,name)=>{if(!name?.endsWith('.tmp'))check()});watcher.on('error',e=>done(undefined,e));
+      // Unix 上原子重命名可能只通知临时文件名；仅在 Windows 避免读锁干扰结果替换。
+      watcher=watch(directory,(_,name)=>{if(!windows||!name?.endsWith('.tmp'))check()});watcher.on('error',e=>done(undefined,e));
       timer=setTimeout(()=>{check();done(undefined)},seconds*1000);check();
     }catch(e){done(undefined,e)}
   });
