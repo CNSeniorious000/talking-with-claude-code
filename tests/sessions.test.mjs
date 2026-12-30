@@ -131,6 +131,23 @@ async function fixture(check, { onData, onMessage } = {}) {
   }
 }
 
+test('overlapping peer events stay consecutive after a failed publication',async()=>{
+  const {register}=await import('../skills/talking-with-claude-code/scripts/peer/hooks/register.ts');
+  const hooks={},files=new Map(),first=Promise.withResolvers(),release=Promise.withResolvers();let fail=true;
+  register((name,handler)=>{hooks[name]=handler});
+  const engine={session:{id:()=>1},fs:{read:()=>JSON.stringify({id:1,target:'fixture'}),write:(file,value)=>files.set(file,value),async rename(from,to){
+    if(fail){fail=false;first.resolve();await release.promise;throw Error('locked')}
+    files.set(to,files.get(from));files.delete(from);
+  }}};
+  await hooks['session.start'](engine,{},()=>({}));
+  const receive=text=>hooks['session.receive'](engine,{origin:{kind:'peer'}},()=>({text}));
+  const failed=receive('first');await first.promise;
+  const replies=Promise.all([receive('second'),receive('third')]);release.resolve();
+  await expect(failed).rejects.toThrow('locked');await replies;
+  expect([...files.keys()]).toEqual(['initialized','1.event','2.event']);
+  expect(['1.event','2.event'].map(file=>JSON.parse(files.get(file)).text)).toEqual(['second','third']);
+});
+
 if(windows)test('Windows never substitutes a hook send for a reply request or misstates the sender mode',()=>fixture(async f=>{
   const api=createSessions({configDir:f.root}),target={id:f.id,pid:process.pid};
   expect((await api.list({noPreview:true})).counts.verified).toBe(1);
