@@ -1,4 +1,9 @@
-import type { Register } from 'claude-code';
+import type { EngineInterface, Register } from 'claude-code';
+
+async function publish($:EngineInterface,seq:number,event:object){
+  const file=`${seq}.event`;
+  await $.fs.write(file+'.tmp',JSON.stringify(event));await $.fs.rename(file+'.tmp',file);
+}
 
 export const register: Register = on => {
   let target='',seq=0;
@@ -11,16 +16,19 @@ export const register: Register = on => {
     await $.fs.write('initialized',job.id);
     return result;
   });
+  // prompt.submit 可能把多条回信合并。按单条投递收取，并等原生入站策略放行后再转交给 Bun。
+  on('session.receive',async ($,e,next)=>{
+    const result=await next(e);
+    if(target&&e.origin.kind==='peer'&&result.text)await publish($,++seq,{kind:'peer',text:result.text});
+    return result;
+  });
   on('prompt.submit',async ($,e,next)=>{
     if(!target)return next(e);
-    const file=`${++seq}.event`;
-    let event:object={kind:'ignored'};
     if(e.origin?.kind==='sdk'){
       const {id,text}=JSON.parse(e.text);
       const sent=await $.tool.call({tool:'SendMessage',to:target,message:text}).catch(()=>null);
-      event={kind:'sent',id,sent:sent&&('deny' in sent?{error:sent.deny}:sent.result)};
-    }else if(e.origin?.kind==='peer'||e.origin?.kind==='unclassified')event={kind:e.origin.kind,text:e.text};
-    await $.fs.write(file+'.tmp',JSON.stringify(event));await $.fs.rename(file+'.tmp',file);
+      await publish($,++seq,{kind:'sent',id,sent:sent&&('deny' in sent?{error:sent.deny}:sent.result)});
+    }else if(e.origin?.kind==='unclassified')await publish($,++seq,{kind:e.origin.kind,text:e.text});
     return {drop:'Transport only'};
   });
 };

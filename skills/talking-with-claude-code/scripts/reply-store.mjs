@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -20,6 +21,17 @@ function publish(directory,name,value){
   const file=join(directory,name),temporary=file+'.tmp';
   writeFileSync(temporary,JSON.stringify(value),{mode:0o600});renameSync(temporary,file);
 }
+async function publishOutcome(directory,name,{messageId,hash,queuedAt},result){
+  const value={messageId,hash,queuedAt,result};
+  if(!windows)return publish(directory,name,value);
+  // Windows 上并发读取可能短暂阻止替换文件。只重试结果文件的原子重命名，绝不重新投递。
+  const file=join(directory,name),temporary=file+'.tmp';
+  writeFileSync(temporary,JSON.stringify(value),{mode:0o600});
+  for(let attempt=0;;attempt++){
+    try{await rename(temporary,file);return}
+    catch(e){if(attempt>=8||!['EPERM','EBUSY','EACCES'].includes(e.code))throw e}
+  }
+}
 function load(request){
   if(!request||basename(request)!=='request.json')throw failure('invalid_argument','--request requires the request.json path returned by send');
   request=resolve(request);const directory=dirname(request),stat=lstatSync(directory);
@@ -35,7 +47,7 @@ function observe(directory,read,seconds){
     const check=()=>{try{const value=read();if(value!==undefined)done(value)}catch(e){done(undefined,e)}};
     try{
       // Subscribe before reading so a reply arriving between invocations cannot be missed.
-      watcher=watch(directory,check);watcher.on('error',e=>done(undefined,e));
+      watcher=watch(directory,(_,name)=>{if(!name?.endsWith('.tmp'))check()});watcher.on('error',e=>done(undefined,e));
       timer=setTimeout(()=>{check();done(undefined)},seconds*1000);check();
     }catch(e){done(undefined,e)}
   });
@@ -82,7 +94,7 @@ export async function receiveReply(request,validateTarget){
               result={status:'submitted',sentAt:new Date().toISOString()};
             }catch(e){result={error:e.code||'failed',message:e.message}}
             // Retain correlation metadata, but discard the potentially large payload after attempting delivery.
-            publish(outgoing,name,{messageId:job.messageId,hash:job.hash,queuedAt:job.queuedAt,result});
+            await publishOutcome(outgoing,name,job,result);
           }
         }
       })().catch(e=>{result={status:'inbox_error',message:e.message};cancel()}).finally(()=>{draining=undefined});
@@ -117,8 +129,11 @@ export async function receiveReply(request,validateTarget){
       const outgoing=join(directory,'outgoing'),undelivered=[];
       for(const name of readdirSync(outgoing).filter(name=>/^[0-9a-f-]{36}\.json$/.test(name))){
         const job=privateFile(join(outgoing,name));if(job.result)continue;
-        undelivered.push(job.messageId);
-        publish(outgoing,name,{messageId:job.messageId,hash:job.hash,queuedAt:job.queuedAt,result:{error:'channel_closed',message:'Channel closed before this queued message was sent'}});
+        if(processed.has(name))await publishOutcome(outgoing,name,job,{error:'outcome_unknown',message:'Could not record the send result. Do not resend.'});
+        else{
+          undelivered.push(job.messageId);
+          await publishOutcome(outgoing,name,job,{error:'channel_closed',message:'Channel closed before this queued message was sent'});
+        }
       }
       if(undelivered.length)result={...result,undelivered};
     }
