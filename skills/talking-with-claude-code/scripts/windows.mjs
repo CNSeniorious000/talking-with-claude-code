@@ -25,6 +25,7 @@ const security=dlopen('advapi32.dll',{
   ConvertSidToStringSidA:{args:['ptr','ptr'],returns:'i32'},
   ConvertStringSecurityDescriptorToSecurityDescriptorW:{args:['ptr','u32','ptr','ptr'],returns:'i32'},
   GetAce:{args:['ptr','u32','ptr'],returns:'i32'},
+  IsWellKnownSid:{args:['ptr','u32'],returns:'i32'},
   EqualSid:{args:['ptr','ptr'],returns:'i32'}
 }).symbols;
 
@@ -41,15 +42,8 @@ export function privateDirectory(){
     return realpathSync(directory);
   }finally{if(sid[0])kernel.LocalFree(Number(sid[0]));if(descriptor[0])kernel.LocalFree(Number(descriptor[0]))}
 }
-export function privateState(file){
-  const path=Buffer.from(file+'\0','utf16le'),acl=new BigUint64Array(1),ace=new BigUint64Array(1),sd=new BigUint64Array(1),user=new BigUint64Array(16),length=new Uint32Array(1);
-  if(!security.GetTokenInformation(-4n,1,ptr(user),user.byteLength,ptr(length))||security.GetNamedSecurityInfoW(ptr(path),1,4,null,null,ptr(acl),null,ptr(sd)))return false;
-  try{
-    if(!acl[0]||new DataView(toArrayBuffer(Number(acl[0]),0,8)).getUint16(4,true)!==1||!security.GetAce(Number(acl[0]),0,ptr(ace)))return false;
-    // Accept only the single user-specific ACCESS_ALLOWED_ACE created above, also on inherited files.
-    return new DataView(toArrayBuffer(Number(ace[0]),0,8)).getUint8(0)===0&&security.EqualSid(Number(user[0]),Number(ace[0])+8)&&ownsRegistration(file,process.pid);
-  }finally{kernel.LocalFree(Number(sd[0]))}
-}
+export const privateState=file=>trustedFile(file,process.pid,true);
+export const ownsRegistration=(file,pid)=>trustedFile(file,pid,false);
 export function checkPeer(directory,ready){
   const peer=ready.peer,file=join(directory,'sessions',peer.pid+'.json'),st=lstatSync(file);
   if(!st.isFile()||!ownsRegistration(file,peer.pid)||processStart(peer.pid)!==peer.procStart)throw Error('Peer unavailable');
@@ -57,21 +51,33 @@ export function checkPeer(directory,ready){
   if(row.pid!==peer.pid||row.sessionId!==peer.id||row.procStart!==peer.procStart||'uds:'+row.messagingSocketPath!==ready.address)throw Error('Peer identity changed');
 }
 
-export function ownsRegistration(file,pid){
-  const path=Buffer.from(file+'\0','utf16le'),owner=new BigUint64Array(1),descriptor=new BigUint64Array(1);
-  if(security.GetNamedSecurityInfoW(ptr(path),1,1,ptr(owner),null,null,null,null,ptr(descriptor))!==0)return false;
+function trustedFile(file,pid,privateOnly){
+  const path=Buffer.from(file+'\0','utf16le'),owner=new BigUint64Array(1),acl=new BigUint64Array(1),ace=new BigUint64Array(1),descriptor=new BigUint64Array(1);
+  if(security.GetNamedSecurityInfoW(ptr(path),1,5,ptr(owner),null,ptr(acl),null,ptr(descriptor))!==0)return false;
   const user=new BigUint64Array(16),info=new BigUint64Array(16),length=new Uint32Array(1),token=new BigUint64Array(1);
   let processHandle;
   try{
-    // Compare SIDs, never account names. -4 is GetCurrentProcessToken(), 1 is TokenUser.
-    if(!security.GetTokenInformation(-4n,1,ptr(user),user.byteLength,ptr(length)))return false;
-    if(security.EqualSid(Number(user[0]),Number(owner[0])))return true;
-    // An elevated Claude can create Administrators-owned files even for a non-elevated hook.
-    // Accept its default owner (TokenOwner) only after matching the process user to our own.
+    if(!owner[0]||!acl[0]||!security.GetTokenInformation(-4n,1,ptr(user),user.byteLength,ptr(length)))return false;
+    const me=Number(user[0]),count=new DataView(toArrayBuffer(Number(acl[0]),0,8)).getUint16(4,true);
+    if(privateOnly&&count!==1)return false;
+    for(let i=0;i<count;i++){
+      if(!security.GetAce(Number(acl[0]),i,ptr(ace)))return false;
+      const header=new DataView(toArrayBuffer(Number(ace[0]),0,8)),type=header.getUint8(0),sid=Number(ace[0])+8;
+      if(!privateOnly&&(type===1||header.getUint8(1)&8))continue; // DENY 或仅继承
+      if(type!==0)return false;
+      if(security.EqualSid(me,sid))continue;
+      // 私有状态只允许自己。注册文件可继承 SYSTEM、Administrators 的写权限，其他账户最多只读。
+      const writes=header.getUint32(4,true)&0x500d0116; // GENERIC_WRITE/ALL、删除、改 ACL/所有者、写数据和属性
+      if(privateOnly||(writes&&!security.IsWellKnownSid(sid,22)&&!security.IsWellKnownSid(sid,26)))return false;
+    }
+    const owned=security.EqualSid(me,Number(owner[0]));
+    if(pid===process.pid&&owned)return true;
+    // 注册文件所有者不能证明目标进程身份。提升权限的 CC 还可能以 Administrators 为默认所有者。
     processHandle=kernel.OpenProcess(0x1000,0,pid);
+    if(!processHandle&&kernel.GetLastError()===87)fail('ESRCH','Registered process exited');
     if(!processHandle||!security.OpenProcessToken(processHandle,8,ptr(token)))return false;
-    return security.GetTokenInformation(token[0],1,ptr(info),info.byteLength,ptr(length))&&security.EqualSid(Number(user[0]),Number(info[0]))&&
-      security.GetTokenInformation(token[0],4,ptr(info),info.byteLength,ptr(length))&&security.EqualSid(Number(owner[0]),Number(info[0]));
+    if(!security.GetTokenInformation(token[0],1,ptr(info),info.byteLength,ptr(length))||!security.EqualSid(me,Number(info[0])))return false;
+    return !!owned||!!(security.GetTokenInformation(token[0],4,ptr(info),info.byteLength,ptr(length))&&security.EqualSid(Number(owner[0]),Number(info[0])));
   }finally{
     if(token[0])kernel.CloseHandle(Number(token[0]));
     if(processHandle)kernel.CloseHandle(processHandle);

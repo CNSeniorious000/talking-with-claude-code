@@ -159,6 +159,20 @@ if(windows)test('Windows never substitutes a hook send for a reply request or mi
   expect(f.connections()).toBe(0);
 }));
 
+if(windows)test('Windows rejects a writable shared registration but permits shared read access',()=>fixture(async f=>{
+  const grant=rights=>execFileSync('icacls.exe',[f.registry,'/grant:r','*S-1-5-32-545:'+rights]);
+  grant('R');expect((await f.run(['list','--no-preview'])).data.counts.verified).toBe(1);
+  grant('M');expect((await f.send()).data.error).toBe('unsafe_registry');expect(f.connections()).toBe(0);
+}));
+
+if(windows)test('Windows rejects missing or mismatched pipes before launching a peer',()=>fixture(async f=>{
+  const api=createSessions({configDir:f.root}),target={id:f.id,pid:process.pid,name:'fixture'};
+  f.registration({messagingSocketPath:f.socketPath+'-gone'});
+  await expect(api.open(target)).rejects.toMatchObject({code:'socket_unavailable'});
+  const {writePipe}=await import('../skills/talking-with-claude-code/scripts/windows.mjs');
+  expect(()=>writePipe({messagingSocketPath:f.socketPath,pid:process.pid+1},undefined,()=>{})).toThrow('server does not match');
+}));
+
 if(windows)test('a reader blocking Windows job replacement cannot lose a submission or strand the peer',async()=>{
   const {dlopen,ptr}=await import('bun:ffi'),{privateDirectory}=await import('../skills/talking-with-claude-code/scripts/windows.mjs');
   const peer=await import('../skills/talking-with-claude-code/scripts/peer.mjs');
@@ -200,7 +214,7 @@ test('list and read inspect the owned live PID without connecting to its inbox',
 }));
 
 test('list --no-preview never opens transcripts and rejects use on other commands', () => fixture(async f => {
-  rmSync(f.transcript);symlinkSync('/nonexistent-transcript',f.transcript);
+  rmSync(f.transcript);mkdirSync(f.transcript);
   const result=await f.run(['list','--no-preview']);
   expect(result.code).toBe(0);expect(result.data.sessions[0].processIdentity).toBe('verified');
   expect(result.data.sessions[0]).not.toHaveProperty('transcriptError');expect(result.data.sessions[0]).not.toHaveProperty('lastMessage');
@@ -261,8 +275,12 @@ test('a registry PID mismatch blocks sending before connection', () => fixture(a
   expect(result.code).toBe(1); expect(result.data.error).toBe('invalid_registry'); expect(f.connections()).toBe(0);
 }));
 
-test('a symlinked registration is refused', () => fixture(async f => {
-  const target = join(f.root, 'registration.json'); writeFileSync(target, readFileSync(f.registry)); rmSync(f.registry); symlinkSync(target, f.registry);
+test('a linked registration is refused', () => fixture(async f => {
+  const target = join(f.root, 'registration.json'); writeFileSync(target, readFileSync(f.registry)); rmSync(f.registry);
+  try{symlinkSync(target,f.registry)}catch(e){
+    if(!windows||e.code!=='EPERM')throw e;
+    symlinkSync(join(f.root,'projects'),f.registry,'junction');
+  }
   const result = await f.send();
   expect(result.code).toBe(1); expect(result.data.error).toBe('unsafe_registry'); expect(f.connections()).toBe(0);
 }));

@@ -291,7 +291,10 @@ async function openChannel(){
   const name=args.name;
   if(!name||name!==name.trim()||[...name].length>64||/["<>\p{C}\p{Zl}\p{Zp}]/u.test(name))fail('invalid_argument','--name requires 1–64 visible characters without quotes or angle brackets');
   const senderMode=permissionMode(),ttl=number('ttl',3600,86400);if(!ttl)fail('invalid_argument','--ttl must be between 1 and 86400 seconds');
-  const channelId=randomUUID(),{row,socket}=target(),inbox=await startReply(fileURLToPath(import.meta.url),row,socket,null,ttl,{id:channelId,name,senderMode});
+  const channelId=randomUUID(),{row,socket}=target();
+  // Windows 只有打开管道句柄才能核对服务端 PID。启动 peer 前检查一次，不写入任何字节，发送时仍会复查。
+  if(windows)windows.writePipe(row,undefined,()=>validateTarget(row,socket));
+  const inbox=await startReply(fileURLToPath(import.meta.url),row,socket,null,ttl,{id:channelId,name,senderMode});
   return {status:'open',channel:inbox.request,channelId,cursor:channelId+':0',address:inbox.address,name,sessionId:row.sessionId,pid:row.pid,expiresAt:inbox.expiresAt};
 }
 async function send() {
