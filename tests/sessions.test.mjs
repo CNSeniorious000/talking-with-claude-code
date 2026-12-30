@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
+import { tmpdir } from 'node:os';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
@@ -6,7 +7,11 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createSessions } from '../skills/talking-with-claude-code/scripts/sessions.mjs';
 
-test('direct clients keep concurrent registries isolated without changing host exit status',()=>fixture(async a=>fixture(async b=>{
+const windows=process.platform==='win32',unixTest=test.skipIf(windows);
+const cli = join(import.meta.dir, '../skills/talking-with-claude-code/scripts/sessions.mjs');
+const channelFrame=(f,text,id=randomUUID())=>({type:'user',from:'uds:'+f.socketPath,msg_id:id,message:{role:'user',content:text}});
+
+unixTest('direct clients keep concurrent registries isolated without changing host exit status',()=>fixture(async a=>fixture(async b=>{
   const first=createSessions({configDir:a.root}),second=createSessions({configDir:b.root}),exitCode=process.exitCode;
   const [x,y]=await Promise.all([first.list({noPreview:true}),second.list({noPreview:true})]);
   expect(x.sessions[0].id).toBe(a.id);expect(y.sessions[0].id).toBe(b.id);
@@ -18,7 +23,7 @@ test('direct clients keep concurrent registries isolated without changing host e
   await Bun.sleep(20);expect(JSON.parse(a.received[0]).message.content).toBe('-');expect(b.connections()).toBe(0);expect(process.exitCode).toBe(exitCode);
 })));
 
-test('direct API composes multiple sends and receives and resumes after timeout',()=>fixture(async f=>{
+unixTest('direct API composes multiple sends and receives and resumes after timeout',()=>fixture(async f=>{
   const api=createSessions({configDir:f.root}),exitCode=process.exitCode,opened=await api.open({id:f.id,pid:process.pid,name:'Bun composition',ttl:60});
   const channel=opened.channel;let cursor=opened.cursor;
   try{
@@ -39,8 +44,7 @@ test('direct API composes multiple sends and receives and resumes after timeout'
   }finally{await api.close({channel})}
 }),10000);
 
-const cli = join(import.meta.dir, '../skills/talking-with-claude-code/scripts/sessions.mjs');
-test('bound channels pin routing, advance their cursor and reject overlapping waits',()=>fixture(async f=>{
+unixTest('bound channels pin routing, advance their cursor and reject overlapping waits',()=>fixture(async f=>{
   const api=createSessions({configDir:f.root}),channel=await api.connect({id:f.id,pid:process.pid,name:'bound'});
   try{
     expect(channel.handle.endsWith('/request.json')).toBe(true);expect(channel.address.startsWith('uds:')).toBe(true);
@@ -60,7 +64,7 @@ test('bound channels pin routing, advance their cursor and reject overlapping wa
   await expect(channel.send({text:'after close'})).rejects.toMatchObject({code:'channel_closed'});
 }),10000);
 
-test('bound channel snapshots resume after timeout and close wakes a pending wait',()=>fixture(async f=>{
+unixTest('bound channel snapshots resume after timeout and close wakes a pending wait',()=>fixture(async f=>{
   const api=createSessions({configDir:f.root}),channel=await api.connect({id:f.id,pid:process.pid,name:'resume'});
   try{
     const before=channel.cursor;expect((await channel.wait({timeout:1})).reply.status).toBe('timeout');expect(channel.cursor).toBe(before);
@@ -74,28 +78,37 @@ test('bound channel snapshots resume after timeout and close wakes a pending wai
   }finally{if(existsSync(channel.handle))await channel.close()}
 }),10000);
 const procStat = process.platform === 'linux' ? readFileSync(`/proc/${process.pid}/stat`, 'utf8') : null;
-const procStart = procStat === null ? execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim() : procStat.slice(procStat.lastIndexOf(')') + 2).split(/\s+/)[19];
+const procStart = windows ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `[Diagnostics.Process]::GetProcessById(${process.pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8' }).trim()
+  : procStat === null ? execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim() : procStat.slice(procStat.lastIndexOf(')') + 2).split(/\s+/)[19];
 const turn = (type, text, parentUuid = null, extra = {}) => ({ type, uuid: randomUUID(), parentUuid, timestamp: new Date().toISOString(), message: { role: type, content: text }, ...extra });
 const boundary = (compactMetadata = {}) => ({ type: 'system', subtype: 'compact_boundary', uuid: randomUUID(), parentUuid: null, compactMetadata });
 
 async function fixture(check, { onData, onMessage } = {}) {
   // A short path avoids macOS's Unix socket path limit; never inspect ~/.claude.
-  const root = mkdtempSync('/tmp/ccs-test-'), id = randomUUID(), peers = new Set(), received = [], requests = new Set();
-  chmodSync(root, 0o700);
+  const root = mkdtempSync(windows ? join(tmpdir(), 'ccs-test-') : '/tmp/ccs-test-'), id = randomUUID(), peers = new Set(), received = [], requests = new Set();
+  if(!windows)chmodSync(root, 0o700);
   mkdirSync(join(root, 'sessions')); mkdirSync(join(root, 'projects')); mkdirSync(join(root, 'projects', 'fixture'));
-  const socketPath = join(root, 'inbox.sock'), registry = join(root, 'sessions', `${process.pid}.json`), transcript = join(root, 'projects', 'fixture', `${id}.jsonl`);
+  const socketPath = windows ? `\\\\.\\pipe\\LOCAL\\ccs-${id}` : join(root, 'inbox.sock'), registry = join(root, 'sessions', `${process.pid}.json`), transcript = join(root, 'projects', 'fixture', `${id}.jsonl`);
+  const hook=windows?{CLAUDE_CODE_SESSION_ID:id,CLAUDE_CODE_MESSAGING_SOCKET:socketPath,CLAUDE_CODE_MESSAGING_TOKEN:randomUUID()}:{};
   let connections = 0;
   const server = createServer({ allowHalfOpen: true }, socket => {
     connections++; peers.add(socket); socket.setEncoding('utf8'); let text = '';
     socket.on('data', chunk => { text += chunk; onData?.(socket, chunk); });
-    socket.on('end', () => { received.push(text); onMessage?.(text,socketPath); socket.end(); });
+    socket.on('end', () => {
+      if(windows&&text){
+        const split=text.indexOf('\n');
+        expect(JSON.parse(text.slice(0,split))).toEqual({type:'auth',token:hook.CLAUDE_CODE_MESSAGING_TOKEN});
+        text=text.slice(split+1);
+      }
+      received.push(text);onMessage?.(text,socketPath);socket.end();
+    });
     socket.on('error', () => {}); socket.on('close', () => peers.delete(socket));
   });
   const registration = patch => writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: id, procStart, cwd: root, name: 'fixture', status: 'idle', messagingSocketPath: socketPath, ...patch }));
   const conversation = (rows, suffix = '') => writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n' + suffix);
   const run = async (argv, input = '') => {
     // A synchronous child would starve this process's mock socket server.
-    const child = Bun.spawn([process.execPath, cli, '--config-dir', root, ...argv], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, CLAUDE_CONFIG_DIR: root, TMPDIR:root } });
+    const child = Bun.spawn([process.execPath, cli, '--config-dir', root, ...argv], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, ...hook, CLAUDE_CONFIG_DIR: root, TMPDIR:root } });
     const timeout = setTimeout(() => child.kill(), 7000);
     try {
       child.stdin.write(input); child.stdin.end();
@@ -117,6 +130,17 @@ async function fixture(check, { onData, onMessage } = {}) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+if(windows)test('Windows never substitutes a hook send for a reply request or misstates the sender mode',()=>fixture(async f=>{
+  const api=createSessions({configDir:f.root}),target={id:f.id,pid:process.pid};
+  expect((await api.list({noPreview:true})).counts.verified).toBe(1);
+  await expect(api.send({...target,text:'no inherited inbox',senderMode:'bypass'})).rejects.toMatchObject({code:'sender_mode_mismatch'});
+  await expect(api.connect({...target,name:'test',senderMode:'bypass'})).rejects.toMatchObject({code:'sender_mode_mismatch'});
+  expect((await f.send('must not send','--wait','0','--sender-mode','bypass')).data.error).toBe('sender_mode_mismatch');
+  f.registration({messagingSocketPath:f.socketPath+'-other'});
+  expect((await f.send('other','--sender-mode','bypass')).data.error).toBe('sender_mode_mismatch');
+  expect(f.connections()).toBe(0);
+}));
 
 test('list and read inspect the owned live PID without connecting to its inbox', () => fixture(async f => {
   const request = turn('user', 'Review this branch'), reply = turn('assistant', 'Still reviewing', request.uuid);
@@ -145,7 +169,7 @@ test('unrecognized transcript types warn once without losing known messages', ()
   expect(result.data.warnings.some(warning=>warning.includes('Invalid transcript record'))).toBe(true);
 }));
 
-test('channels inventories retained handles without sending and refuses symlinked state', () => fixture(async f => {
+unixTest('channels inventories retained handles without sending and refuses symlinked state', () => fixture(async f => {
   const opened=await f.run(['open','--id',f.id,'--pid',String(process.pid),'--name','inventory']);
   expect(opened.code).toBe(0);
   const listed=await f.run(['channels']);expect(listed.data.channels).toHaveLength(1);
@@ -156,7 +180,7 @@ test('channels inventories retained handles without sending and refuses symlinke
   rmSync(alias);expect(f.connections()).toBe(0);
 }));
 
-test('message status distinguishes unknown messages from closed channels and rejects path IDs', () => fixture(async f => {
+unixTest('message status distinguishes unknown messages from closed channels and rejects path IDs', () => fixture(async f => {
   const opened=await f.run(['open','--id',f.id,'--pid',String(process.pid),'--name','status']),channel=opened.data.channel;
   const messageId=randomUUID();
   expect((await f.run(['status','--channel',channel,'--message-id',messageId])).data.error).toBe('message_unknown');
@@ -197,19 +221,19 @@ test('a symlinked registration is refused', () => fixture(async f => {
   expect(result.code).toBe(1); expect(result.data.error).toBe('unsafe_registry'); expect(f.connections()).toBe(0);
 }));
 
-test('a symlinked socket is refused', () => fixture(async f => {
+unixTest('a symlinked socket is refused', () => fixture(async f => {
   const alias = join(f.root, 'alias.sock'); symlinkSync(f.socketPath, alias); f.registration({ messagingSocketPath: alias });
   const result = await f.send();
   expect(result.code).toBe(1); expect(result.data.error).toBe('unsafe_socket'); expect(f.connections()).toBe(0);
 }));
 
-test('a symlinked socket directory is refused', () => fixture(async f => {
+unixTest('a symlinked socket directory is refused', () => fixture(async f => {
   const alias = join(f.root, 'alias'); symlinkSync(f.root, alias); f.registration({ messagingSocketPath: join(alias, 'inbox.sock') });
   const result = await f.send();
   expect(result.code).toBe(1); expect(result.data.error).toBe('unsafe_socket'); expect(f.connections()).toBe(0);
 }));
 
-test('a group/world-writable socket directory is refused', () => fixture(async f => {
+unixTest('a group/world-writable socket directory is refused', () => fixture(async f => {
   chmodSync(f.root, 0o777);
   const result = await f.send();
   expect(result.code).toBe(1); expect(result.data.error).toBe('unsafe_socket'); expect(f.connections()).toBe(0);
@@ -232,7 +256,7 @@ test('a large Unicode message is flushed completely before submission is reporte
   expect(f.received).toHaveLength(1); expect(JSON.parse(f.received[0]).message.content).toBe(text);
 }));
 
-test('a disconnect during a write reports an unknown outcome instead of safe failure or submission', async () => {
+unixTest('a disconnect during a write reports an unknown outcome instead of safe failure or submission', async () => {
   let bytes = 0;
   await fixture(async f => {
     const result = await f.send('x'.repeat(900000));
@@ -241,7 +265,7 @@ test('a disconnect during a write reports an unknown outcome instead of safe fai
   }, { onData(socket, chunk) { bytes += Buffer.byteLength(chunk); socket.destroy(); } });
 });
 
-test('a half-closed peer that stops reading cannot leave a write hanging', async () => {
+unixTest('a half-closed peer that stops reading cannot leave a write hanging', async () => {
   let bytes = 0;
   await fixture(async f => {
     const result = await f.send('x'.repeat(900000));
@@ -436,6 +460,7 @@ function postReply(address,frames) {
   peer.on('error',()=>{});
 }
 
+describe.skipIf(windows)('Unix reply inboxes',()=>{
 test('send --wait receives the first native reply and removes its request-specific inbox', () => fixture(async f=>{
   const result=await f.send('Explain ORCHID','--wait','2'),sent=JSON.parse(f.received[0]);
   expect(result.code).toBe(0);expect(result.data.reply.status).toBe('received');expect(result.data.reply.text).toBe('ORCHID uses PostgreSQL');
@@ -604,6 +629,8 @@ test('closing a request wakes its active waiter without resending',()=>fixture(a
   const stopped=await pending;expect(stopped.code).toBe(2);expect(['cancelled','closed']).toContain(stopped.data.reply.status);expect(f.connections()).toBe(1);
 }));
 
+});
+
 for(const mode of ['bypass','prompting']){
   test(`explicit sender mode uses native wrapper metadata: ${mode}`,()=>fixture(async f=>{
     const result=await f.send('Permission-class test','--sender-mode',mode);
@@ -615,7 +642,7 @@ for(const mode of ['bypass','prompting']){
   }));
 }
 
-test('waiting does not implicitly attest a permission mode',()=>fixture(async f=>{
+unixTest('waiting does not implicitly attest a permission mode',()=>fixture(async f=>{
   const result=await f.send('Unknown host mode','--wait','0'),frame=JSON.parse(f.received[0]);
   expect(result.data.reply.status).toBe('pending');expect(frame.message.content).not.toContain('from-mode=');
 }));
@@ -625,10 +652,9 @@ test('invalid sender mode is refused before any socket connection',()=>fixture(a
   expect((await f.run(['list','--sender-mode','bypass'])).data.error).toBe('invalid_argument');expect(f.connections()).toBe(0);
 }));
 
+describe.skipIf(windows)('Unix channels',()=>{
 const cursorAt=(channel,seq)=>JSON.parse(readFileSync(channel)).channel.id+':'+seq;
 const openTestChannel=(f,...args)=>f.run(['open','--id',f.id,'--pid',String(process.pid),'--name','Codex · 主任务',...args]);
-const channelFrame=(f,text,id=randomUUID())=>({type:'user',from:'uds:'+f.socketPath,msg_id:id,message:{role:'user',content:text}});
-
 test('a named channel supports multiple sends and replies at one address without resending',()=>fixture(async f=>{
   const opened=await openTestChannel(f,'--sender-mode','bypass'),{channel,address}=opened.data;
   expect(opened.code).toBe(0);expect(f.connections()).toBe(0);
@@ -896,3 +922,4 @@ test('a paused channel worker returns queued with an ID and later submits the sa
     expect(f.connections()).toBe(1);
   }finally{if(!resumed)process.kill(pid,'SIGCONT');if(child?.exitCode===null)child.kill();if(child)await child.exited}
 },{onMessage:(text,path)=>{const sent=JSON.parse(text);postReply(sent.from,[{type:'user',from:'uds:'+path,message:{role:'user',content:'resumed'}}])}}),20000);
+});

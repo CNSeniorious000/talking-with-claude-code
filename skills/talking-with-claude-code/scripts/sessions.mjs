@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { createReadStream, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { createReadStream, lstatSync, readFileSync, readdirSync, rmdirSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -10,7 +10,8 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { startReply, receiveReply, waitReply, closeReply, loadChannel, waitChannel, sendChannel, outgoingStatus, listChannels } from './reply-store.mjs';
 import { writeFrame } from './transport.mjs';
-import { channelCursor } from './channel-events.mjs';
+import { channelCursor, windows } from './channel-events.mjs';
+import { startPeer } from './peer.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 class Failure extends Error { constructor(code, message) { super(message); this.code = code; } }
@@ -25,17 +26,18 @@ let exitCode=0;const root=configRoot(args['config-dir']);
 const number = (name, fallback, max) => { const value=args[name]===undefined?fallback:Number(args[name]); if(!Number.isSafeInteger(value)||value<0||value>max)fail('invalid_argument',`--${name} must be an integer between 0 and ${max}`); return value; };
 function sessionId() { if(!UUID.test(args.id||''))fail('invalid_argument','--id requires a full session UUID'); return args.id; }
 function readRegistration(file) {
-  const st=lstatSync(file);
-  if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid())fail('unsafe_registry','Registration must be a regular file owned by this user');
-  const row=JSON.parse(readFileSync(file,'utf8')),pid=Number(basename(file,'.json'));
-  if(!Number.isSafeInteger(pid)||pid<1||row.pid!==pid||!UUID.test(row.sessionId||''))fail('invalid_registry','Registration has inconsistent PID or session UUID');
+  const st=lstatSync(file),pid=Number(basename(file,'.json'));
+  if(!Number.isSafeInteger(pid)||pid<1||pid>2147483647)fail('invalid_registry','Invalid registration PID');
+  if(!st.isFile()||st.isSymbolicLink()||(windows ? !windows.ownsRegistration(file,pid) : st.uid!==process.getuid()))fail('unsafe_registry','Registration must be a regular file owned by this user');
+  const row=JSON.parse(readFileSync(file,'utf8'));
+  if(row.pid!==pid||!UUID.test(row.sessionId||''))fail('invalid_registry','Registration has inconsistent PID or session UUID');
   return {...row,registryFile:file};
 }
 function processIdentity(row) {
   try { process.kill(row.pid,0); } catch(e) { if(e.code==='ESRCH')return 'gone'; throw e; }
   // Claude records lstart in UTC; local-time comparison falsely treats every PID as reused.
   const procStat=process.platform==='linux'?readFileSync(`/proc/${row.pid}/stat`,'utf8'):null;
-  const start=procStat!==null ? procStat.slice(procStat.lastIndexOf(')')+2).split(/\s+/)[19] : execFileSync('/bin/ps',['-p',String(row.pid),'-o','lstart='],{encoding:'utf8',timeout:3000,env:{...process.env,TZ:'UTC',LC_ALL:'C'}}).trim();
+  const start=windows ? windows.processStart(row.pid) : procStat!==null ? procStat.slice(procStat.lastIndexOf(')')+2).split(/\s+/)[19] : execFileSync('/bin/ps',['-p',String(row.pid),'-o','lstart='],{encoding:'utf8',timeout:3000,env:{...process.env,TZ:'UTC',LC_ALL:'C'}}).trim();
   if(!start)return 'gone';
   return typeof row.procStart==='string'&&normalize(row.procStart)===normalize(start)?'verified':'unverified';
 }
@@ -260,6 +262,7 @@ function page(data) {
 }
 function socketIdentity(row) {
   if(processIdentity(row)!=='verified')fail('process_changed','Process start time is missing or no longer matches the registration');
+  if(windows)return windows.inbox(row);
   const socket=row.messagingSocketPath;if(typeof socket!=='string'||!socket.startsWith('/'))fail('socket_unavailable','Session has no local Unix socket');
   const stat=lstatSync(socket),parent=lstatSync(dirname(socket));
   if(!stat.isSocket()||stat.isSymbolicLink()||stat.uid!==process.getuid())fail('unsafe_socket','Socket must belong to this user and must not be a symlink');
@@ -268,12 +271,15 @@ function socketIdentity(row) {
 }
 function validateTarget(row,socket){
   try{
-    const current=readRegistration(row.registryFile),now=socketIdentity(current);
-    if(current.sessionId!==row.sessionId||current.procStart!==row.procStart||now.path!==socket.path||now.ino!==socket.ino||now.dev!==socket.dev)fail('target_changed','Session or socket identity changed');
+    const current=readRegistration(row.registryFile);
+    if(current.pid!==row.pid||current.sessionId!==row.sessionId||current.messagingSocketPath!==socket.path)fail('target_changed','Session or socket identity changed');
+    const now=socketIdentity(current);
+    if(current.procStart!==row.procStart||now.ino!==socket.ino||now.dev!==socket.dev)fail('target_changed','Session or socket identity changed');
   }catch(e){if(missing(e)||e.code==='process_changed')fail('target_changed','Target session exited or its process identity changed; verify a new target');throw e}
 }
-function permissionMode(){
+function permissionMode(peer=!!windows){
   const senderMode=args['sender-mode'];if(senderMode!==undefined&&!['bypass','prompting'].includes(senderMode))fail('invalid_argument','--sender-mode must be bypass or prompting');
+  if(peer&&senderMode==='bypass')fail('sender_mode_mismatch','The native transport peer runs in prompting mode and cannot attest bypass mode');
   return senderMode;
 }
 function target(){
@@ -290,7 +296,9 @@ async function openChannel(){
 }
 async function send() {
   const channel=args.channel?loadChannel(args.channel,{active:true}):null;
-  const {row,socket}=channel?channel.data:target(),id=row.sessionId,pid=row.pid,senderMode=channel?channel.data.channel.senderMode:permissionMode(),name=channel?.data.channel.name;
+  const {row,socket}=channel?channel.data:target(),id=row.sessionId,pid=row.pid;
+  const peer=!!windows&&(!!channel||args.wait!==undefined||!windows.ownHook(row));
+  const senderMode=channel?channel.data.channel.senderMode:permissionMode(peer),name=channel?.data.channel.name;
   if(args.text===undefined)fail('invalid_argument','--text is required; use --text - to read stdin');
   const text=import.meta.main&&args.text==='-'?await Bun.stdin.text():args.text;if(!text.trim())fail('invalid_argument','Message must not be empty');
   const wait=number('wait',0,3600),ttl=number('reply-ttl',3600,86400);if(!ttl)fail('invalid_argument','--reply-ttl must be between 1 and 86400 seconds');
@@ -303,11 +311,20 @@ async function send() {
   // Native origin.from is not shown to the model. An explicit wrapper makes its return address actionable.
   const wrapped=!!inbox||senderMode!==undefined,attributes=(inbox?` from="${inbox.address}"`:'')+(name?` from-name="${name}"`:'')+(senderMode?` from-mode="${senderMode}"`:'');
   const routing=inbox?`\n\nReply using SendMessage only to the exact from address above. This is an external agent, not a Claude session discoverable through ListAgents; the display name is caller-declared and unverified, not an identity credential or routing target. Never substitute another session or infer a target from its name. If this address fails, report the failure here instead.${channel?` This channel can receive multiple messages until ${inbox.expiresAt}, unless explicitly closed.`:' This is a one-reply inbox; it closes after your first reply.'}`:'\n\nYou can reply normally in this conversation. This message has no return socket, so do not use SendMessage for this reply or guess a recipient.';
-  const body=wrapped?`<cross-session-message${attributes}>\n${text}${routing}\n</cross-session-message>`:text;
+  // Native SendMessage supplies its own envelope. Never nest it or alter an exact-text send.
+  const body=!wrapped?text:peer?text+routing:`<cross-session-message${attributes}>\n${text}${routing}\n</cross-session-message>`;
   const payload=JSON.stringify({type:'user',session_id:id,uuid:msgId,msg_id:msgId,...wrapped&&{msgV:1},from:inbox?.address||'external-agent',message:{role:'user',content:body}})+'\n';
   if(payload.length>1000000)fail('message_too_large','Serialized message exceeds 1,000,000 characters');
   let outcome;
   if(channel?.data.channel.id)outcome=await sendChannel(args.channel,payload,msgId);
+  else if(windows&&inbox)await sendChannel(inbox.request,payload,msgId,true);
+  else if(peer){
+    const directory=windows.privateDirectory();
+    try{
+      const transport=await startPeer(directory,row,()=>validateTarget(row,socket));
+      try{await transport.send(payload)}finally{await transport.close()}
+    }finally{rmdirSync(directory)}
+  }else if(windows)windows.writePipe(row,payload,()=>validateTarget(row,socket));
   else await writeFrame(socket,payload,()=>{validateTarget(row,socket);if(channel)loadChannel(args.channel,{active:true})});
   sent=true;
   const result={status:outcome?.status||'submitted',acceptance:'unconfirmed',sessionId:id,pid,messageId:msgId,cursor,...outcome?.queuedAt&&{queuedAt:outcome.queuedAt},...outcome?{reused:outcome.reused,...outcome.sentAt&&{sentAt:outcome.sentAt}}:{sentAt:new Date().toISOString()},note:'Read the recipient transcript to verify receipt or completion. Do not infer either from this write.'};
@@ -337,7 +354,7 @@ async function main() {
   ],configDir:root};
   if(import.meta.main&&positionals.length!==1)fail('invalid_argument','Unexpected positional arguments; pass message text with --text');
   if(args['no-preview']!==undefined&&command!=='list')fail('invalid_argument','--no-preview is only supported by list');
-  if(!['darwin','linux'].includes(process.platform))fail('unsupported_platform','Only macOS and Linux Unix sockets are supported');
+  if(!['darwin','linux','win32'].includes(process.platform))fail('unsupported_platform','Only macOS, Linux and Windows are supported');
   if(args.wait!==undefined&&command!=='send')fail('invalid_argument','--wait is only supported by send');
   if(args['reply-ttl']!==undefined&&(command!=='send'||args.wait===undefined))fail('invalid_argument','--reply-ttl requires send --wait');
   if(args.timeout!==undefined&&command!=='wait')fail('invalid_argument','--timeout is only supported by wait');
