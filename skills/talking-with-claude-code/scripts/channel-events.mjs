@@ -1,6 +1,9 @@
-import { appendFileSync, closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+
+export const windows=process.platform==='win32'?await import('./windows.mjs'):null;
+export const isPrivate=(file,stat)=>windows?windows.privateState(file):stat.uid===process.getuid()&&!(stat.mode&0o077);
 
 const failure=(code,message)=>Object.assign(new Error(message),{code});
 const readers=new Map(),maxBytes=16*1024*1024,maxEvents=256;
@@ -18,7 +21,7 @@ export function channelEvents(directory){
   const file=join(directory,'events.ndjson'),fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW);
   try{
     const stat=fstatSync(fd);
-    if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)||stat.size>maxBytes)throw failure('unsafe_request','Invalid channel event log');
+    if(!stat.isFile()||(windows&&lstatSync(file).isSymbolicLink())||!isPrivate(file,stat)||stat.size>maxBytes)throw failure('unsafe_request','Invalid channel event log');
     let reader=readers.get(file);
     if(!reader){reader={ino:stat.ino,dev:stat.dev,offset:0,decoder:new StringDecoder('utf8'),tail:'',events:[]};readers.set(file,reader)}
     if(reader.ino!==stat.ino||reader.dev!==stat.dev||stat.size<reader.offset)throw failure('invalid_event_log','Channel event log was replaced or truncated');

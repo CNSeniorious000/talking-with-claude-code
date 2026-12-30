@@ -6,7 +6,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -14,4 +14,12 @@ jobs:
         with:
           bun-version: latest
       - run: bun test
+      - if: runner.os == 'Windows'
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$env:RUNNER_TEMP\cc" @anthropic-ai/claude-code-win32-x64@2.1.358
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\cc\node_modules\@anthropic-ai\claude-code-win32-x64" -Filter claude.exe -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'Missing native Claude Code binary' }
+          $env:PATH = $exe.DirectoryName + ';' + $env:PATH
+          bun tests/windows.mjs
       - run: bunx --package typescript tsc --noEmit --strict --module NodeNext --target ES2022 tests/sessions.typecheck.mts
