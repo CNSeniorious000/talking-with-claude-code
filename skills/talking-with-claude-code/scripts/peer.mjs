@@ -77,7 +77,7 @@ export async function startPeer(directory,row,validate,{name,onReply,onReceipt}=
     child.stdin.write(JSON.stringify({type:'control_request',request_id:randomUUID(),request:{subtype:'initialize'}})+'\n');
     timer=setTimeout(()=>stop(failure('peer_unavailable','Claude Code messaging peer did not initialize')),8000);
     await ready.promise;clearTimeout(timer);
-    const registry=join(root,'sessions',`${child.pid}.json`),peer=JSON.parse(readFileSync(registry,'utf8'));
+    const registry=join(root,'sessions',`${child.pid}.json`),peer=windows?windows.readRegistration(registry,child.pid):JSON.parse(readFileSync(registry,'utf8'));
     if(peer.sessionId!==id||peer.pid!==child.pid||!peer.messagingSocketPath)throw failure('peer_unavailable','Missing native peer registration');
     return {address:'uds:'+peer.messagingSocketPath,peer:{id,pid:child.pid,procStart:peer.procStart},close,
       cancel:()=>done.resolve({status:'cancelled'}),wait:seconds=>{timer=setTimeout(()=>done.resolve({status:'timeout'}),seconds*1000);return done.promise},

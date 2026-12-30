@@ -1,8 +1,8 @@
 import { CString, dlopen, ptr, toArrayBuffer } from 'bun:ffi';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 
 const kernel=dlopen('kernel32.dll',{
   CreateDirectoryW:{args:['ptr','ptr'],returns:'i32'},
@@ -43,11 +43,23 @@ export function privateDirectory(){
   }finally{if(sid[0])kernel.LocalFree(Number(sid[0]));if(descriptor[0])kernel.LocalFree(Number(descriptor[0]))}
 }
 export const privateState=file=>trustedFile(file,process.pid,true);
-export const ownsRegistration=(file,pid)=>trustedFile(file,pid,false);
+export function readRegistration(file,pid){
+  const directory=dirname(file),parent=lstatSync(directory);
+  if(!parent.isDirectory()||parent.isSymbolicLink()||!trustedFile(directory,pid,false))fail('unsafe_registry','Untrusted session registry directory');
+  const stat=lstatSync(file,{bigint:true});
+  if(!stat.isFile()||stat.isSymbolicLink()||!trustedFile(file,pid,false))fail('unsafe_registry','Untrusted session registration');
+  // 注册信息可能被原子替换。只从与已检查文件身份一致的打开句柄读取。
+  const fd=openSync(file,'r');
+  try{
+    const opened=fstatSync(fd,{bigint:true});
+    if(!stat.ino||opened.ino!==stat.ino||opened.dev!==stat.dev)fail('target_changed','Registration changed while opening');
+    return JSON.parse(readFileSync(fd,'utf8'));
+  }finally{closeSync(fd)}
+}
 export function checkPeer(directory,ready){
-  const peer=ready.peer,file=join(directory,'sessions',peer.pid+'.json'),st=lstatSync(file);
-  if(!st.isFile()||!ownsRegistration(file,peer.pid)||processStart(peer.pid)!==peer.procStart)throw Error('Peer unavailable');
-  const row=JSON.parse(readFileSync(file,'utf8'));
+  const peer=ready.peer,file=join(directory,'sessions',peer.pid+'.json');
+  if(processStart(peer.pid)!==peer.procStart)throw Error('Peer unavailable');
+  const row=readRegistration(file,peer.pid);
   if(row.pid!==peer.pid||row.sessionId!==peer.id||row.procStart!==peer.procStart||'uds:'+row.messagingSocketPath!==ready.address)throw Error('Peer identity changed');
 }
 
@@ -67,7 +79,7 @@ function trustedFile(file,pid,privateOnly){
       if(type!==0)return false;
       if(security.EqualSid(me,sid))continue;
       // 私有状态只允许自己。注册文件可继承 SYSTEM、Administrators 的写权限，其他账户最多只读。
-      const writes=header.getUint32(4,true)&0x500d0116; // GENERIC_WRITE/ALL、删除、改 ACL/所有者、写数据和属性
+      const writes=header.getUint32(4,true)&0x500d0156; // GENERIC_WRITE/ALL、删除（含 FILE_DELETE_CHILD）、改 ACL/所有者、写数据和属性
       if(privateOnly||(writes&&!security.IsWellKnownSid(sid,22)&&!security.IsWellKnownSid(sid,26)))return false;
     }
     const owned=security.EqualSid(me,Number(owner[0]));

@@ -26,10 +26,13 @@ let exitCode=0;const root=configRoot(args['config-dir']);
 const number = (name, fallback, max) => { const value=args[name]===undefined?fallback:Number(args[name]); if(!Number.isSafeInteger(value)||value<0||value>max)fail('invalid_argument',`--${name} must be an integer between 0 and ${max}`); return value; };
 function sessionId() { if(!UUID.test(args.id||''))fail('invalid_argument','--id requires a full session UUID'); return args.id; }
 function readRegistration(file) {
-  const st=lstatSync(file),pid=Number(basename(file,'.json'));
+  const pid=Number(basename(file,'.json'));
   if(!Number.isSafeInteger(pid)||pid<1||pid>2147483647)fail('invalid_registry','Invalid registration PID');
-  if(!st.isFile()||st.isSymbolicLink()||(windows ? !windows.ownsRegistration(file,pid) : st.uid!==process.getuid()))fail('unsafe_registry','Registration must be a regular file owned by this user');
-  const row=JSON.parse(readFileSync(file,'utf8'));
+  if(!windows){
+    const st=lstatSync(file);
+    if(!st.isFile()||st.isSymbolicLink()||st.uid!==process.getuid())fail('unsafe_registry','Registration must be a regular file owned by this user');
+  }
+  const row=windows?windows.readRegistration(file,pid):JSON.parse(readFileSync(file,'utf8'));
   if(row.pid!==pid||!UUID.test(row.sessionId||''))fail('invalid_registry','Registration has inconsistent PID or session UUID');
   return {...row,registryFile:file};
 }

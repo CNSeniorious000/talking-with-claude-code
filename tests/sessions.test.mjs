@@ -165,6 +165,14 @@ if(windows)test('Windows rejects a writable shared registration but permits shar
   grant('M');expect((await f.send()).data.error).toBe('unsafe_registry');expect(f.connections()).toBe(0);
 }));
 
+if(windows)test('Windows rejects delete-child access on the sessions directory',()=>fixture(async f=>{
+  const directory=join(f.root,'sessions');
+  execFileSync('icacls.exe',[directory,'/grant:r','*S-1-5-32-545:(RX)']);
+  expect((await f.run(['list','--no-preview'])).data.counts.verified).toBe(1);
+  execFileSync('icacls.exe',[directory,'/grant:r','*S-1-5-32-545:(DC)']);
+  expect((await f.run(['list','--no-preview'])).data.warnings[0]?.error).toBe('unsafe_registry');expect(f.connections()).toBe(0);
+}));
+
 if(windows)test('Windows rejects missing or mismatched pipes before launching a peer',()=>fixture(async f=>{
   const api=createSessions({configDir:f.root}),target={id:f.id,pid:process.pid,name:'fixture'};
   f.registration({messagingSocketPath:f.socketPath+'-gone'});
